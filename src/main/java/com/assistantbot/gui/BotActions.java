@@ -2,6 +2,7 @@ package com.assistantbot.gui;
 
 import com.assistantbot.AssistantManager;
 import com.assistantbot.bot.AssistantBot;
+import com.assistantbot.bot.BotPlayer;
 import com.assistantbot.task.FollowTask;
 import com.assistantbot.task.IdleTask;
 import com.assistantbot.task.PlanTask;
@@ -17,10 +18,44 @@ import net.minecraft.server.level.ServerPlayer;
 public final class BotActions {
     private BotActions() {}
 
-    public static void summon(ServerPlayer player) {
-        AssistantManager.getInstance().summon(player);
+    /** Outcome of {@link #summon(ServerPlayer)}. */
+    public enum SummonResult {
+        /** A new bot was spawned for the player. */
+        SUMMONED,
+        /** The player already has a bot; nothing was spawned. */
+        ALREADY_HAS_BOT,
+        /** The target is itself an assistant bot; bots can't own bots. */
+        TARGET_IS_BOT
+    }
+
+    /**
+     * Summons the player's bot. Each player may only have one: if theirs already
+     * exists, no new bot is spawned, but they still get a Bot Remote if they no
+     * longer have one in their inventory.
+     */
+    public static SummonResult summon(ServerPlayer player) {
+        if (player instanceof BotPlayer) {
+            return SummonResult.TARGET_IS_BOT;
+        }
+
+        AssistantManager manager = AssistantManager.getInstance();
+        AssistantBot existing = manager.getBot(player.getUUID());
+        if (existing != null) {
+            boolean gaveRemote = BotRemoteItem.giveTo(player);
+            player.sendSystemMessage(Component.literal(
+                    "§e[Assistant] You already have a bot (" + existing.getBotName() + "). "
+                    + (gaveRemote ? "Added a Bot Remote to your inventory. " : "")
+                    + "Dismiss it first if you want a new one."), false);
+            return SummonResult.ALREADY_HAS_BOT;
+        }
+
+        if (manager.summon(player) == null) {
+            // Defensive: the manager enforces the same one-bot rule.
+            return SummonResult.ALREADY_HAS_BOT;
+        }
         BotRemoteItem.giveTo(player);
         player.sendSystemMessage(Component.literal("§a[Assistant] Bot summoned!"), false);
+        return SummonResult.SUMMONED;
     }
 
     public static void dismiss(ServerPlayer player) {

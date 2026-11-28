@@ -309,18 +309,22 @@ public class AssistantBot {
     }
 
     public void destroy(@Nullable Component disconnectReason) {
+        // Each cleanup step is isolated so a failing task cleanup can't skip the despawn:
+        // a bot dropped from AssistantManager but left in the world would be an orphan
+        // that no longer counts toward its owner's one-bot limit.
         if (currentTask != null) {
             BotTask task = currentTask;
             currentTask = null;
-            task.onStop(this);
+            runCleanup("stop its current task", () -> task.onStop(this));
         }
         if (savedTask != null) {
             BotTask saved = savedTask;
             savedTask = null;
-            saved.onStop(this);
+            runCleanup("stop its saved task", () -> saved.onStop(this));
         }
         if (pathfinder != null) {
-            pathfinder.destroy();
+            BotPathfinder finder = pathfinder;
+            runCleanup("clear its path", finder::destroy);
             pathfinder = null;
         }
         if (botPlayer != null) {
@@ -330,6 +334,14 @@ public class AssistantBot {
         }
         world = null;
         AssistantMod.LOGGER.info("Assistant bot {} (for {}) destroyed", botName, ownerName);
+    }
+
+    private void runCleanup(String step, Runnable cleanup) {
+        try {
+            cleanup.run();
+        } catch (RuntimeException e) {
+            AssistantMod.LOGGER.warn("Assistant bot {} failed to {} while being destroyed", botName, step, e);
+        }
     }
 
     // --- Accessors ---

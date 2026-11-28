@@ -1,6 +1,7 @@
 package com.assistantbot;
 
 import com.assistantbot.bot.AssistantBot;
+import com.assistantbot.bot.BotPlayer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -87,11 +88,18 @@ public class AssistantManager {
         return caseInsensitiveMatch;
     }
 
-    public AssistantBot summon(ServerPlayer owner) {
+    /**
+     * Spawns a bot for {@code owner}. Each owner may have at most one bot, and bots
+     * can't own bots, so this spawns nothing and returns {@code null} when the owner
+     * already has a bot or is itself an assistant bot.
+     */
+    public @Nullable AssistantBot summon(ServerPlayer owner) {
+        if (owner instanceof BotPlayer) {
+            return null;
+        }
         UUID ownerUuid = owner.getUUID();
-
         if (bots.containsKey(ownerUuid)) {
-            remove(ownerUuid);
+            return null;
         }
 
         Set<String> takenNames = new HashSet<>();

@@ -30,7 +30,7 @@ Output jar: `build/libs/assistant-bot-<version>.jar`
 
 | Command | Description |
 |---------|-------------|
-| `/assistant summon` | Spawn your personal bot |
+| `/assistant summon` | Spawn your personal bot (one per player; if you already have one, nothing spawns and you just get a Bot Remote if yours is missing) |
 | `/assistant dismiss [target\|all]` | Remove your bot, a named/offline owner's bot (by owner name, `Bot_<owner>`, or UUID), or `all` (ops/console/RCON). `/assistant <player> dismiss` also works when `<player>` is offline, and vanilla `/kick Bot_<owner>` cleanly dismisses the bot |
 | `/assistant list` | List all active bots (`Bot_<owner>`), whether their owner is online/offline, task status, and position |
 | `/assistant follow` / `come` | Bot follows you |
@@ -58,7 +58,7 @@ A point-and-click menu (`com.assistantbot.gui`) for non-CLI users. A vanilla com
 marked via `custom_data` ("Bot Remote") opens a `ChestMenu` on
 right-click (`UseItemCallback`); clicks are caught in `clicked` and dispatched to
 `BotActions` (shared with the commands). Build text is captured through an
-`AnvilMenu` rename box. The remote is auto-given on `summon`.
+`AnvilMenu` rename box. The remote is auto-given on `summon`, including a refused re-summon when the player has lost theirs.
 
 ## Design Decisions
 
