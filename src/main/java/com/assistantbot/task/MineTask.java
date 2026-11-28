@@ -2,10 +2,13 @@ package com.assistantbot.task;
 
 import com.assistantbot.bot.AssistantBot;
 import com.assistantbot.util.BlockHelper;
+import com.assistantbot.util.ClaimGuard;
 import com.assistantbot.util.InventoryHelper;
 import com.assistantbot.util.LookHelper;
 import com.assistantbot.util.NavigationHelper;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 
@@ -39,6 +42,12 @@ public class MineTask implements BotTask {
 
     @Override
     public TickResult tick(AssistantBot bot) {
+        if (phase != MinePhase.DONE && !ClaimGuard.canBreakBlock(bot, targetPos, false)) {
+            NavigationHelper.stopMoving(bot);
+            bot.getPathfinder().clearPath();
+            notifyBlocked(bot);
+            return TickResult.FAILED;
+        }
         return switch (phase) {
             case APPROACHING -> tickApproaching(bot);
             case EQUIPPING   -> tickEquipping(bot);
@@ -85,12 +94,24 @@ public class MineTask implements BotTask {
         breakingTicks += 5; // we tick every 5 game ticks
 
         if (breakingTicks >= breakingTicksRequired) {
-            BlockHelper.breakBlock(bot, targetPos);
+            boolean broken = BlockHelper.breakBlock(bot, targetPos);
+            if (!broken) {
+                notifyBlocked(bot);
+                return TickResult.FAILED;
+            }
             phase = MinePhase.DONE;
             return TickResult.COMPLETE;
         }
 
         return TickResult.CONTINUE;
+    }
+
+    private void notifyBlocked(AssistantBot bot) {
+        ServerPlayer owner = bot.getOwnerPlayer();
+        if (owner != null && !owner.hasDisconnected()) {
+            owner.sendSystemMessage(Component.literal(
+                    "§c[Assistant] Cannot mine at " + targetPos.toShortString() + " — protected by a claim."));
+        }
     }
 
     @Override

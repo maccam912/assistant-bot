@@ -1,5 +1,6 @@
 package com.assistantbot.bot;
 
+import com.assistantbot.AssistantManager;
 import com.assistantbot.AssistantMod;
 import com.assistantbot.nav.BotPathfinder;
 import com.assistantbot.task.BotTask;
@@ -13,15 +14,20 @@ import com.assistantbot.task.TickResult;
 import com.assistantbot.task.ThinkTask;
 import com.assistantbot.task.UndoBuildTask;
 import com.mojang.authlib.GameProfile;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.players.NameAndId;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Core bot class wrapping a BotPlayer. Owns the state machine that drives
@@ -30,9 +36,13 @@ import net.minecraft.world.phys.Vec3;
  * save/restore the previous task via boxing.
  */
 public class AssistantBot {
+    public static final String BOT_NAME_PREFIX = "Bot_";
+    private static final int MAX_PLAYER_NAME_LENGTH = 16;
+
     private final UUID ownerUuid;
     private final String ownerName;
     private final UUID botUuid;
+    private final String botName;
     private ServerLevel world;
     private BotPlayer botPlayer;
 
@@ -51,13 +61,19 @@ public class AssistantBot {
     private long downedUntilTick = -1; // -1 = not downed; uses -1 sentinel to avoid tick-0 edge case
 
     public AssistantBot(ServerPlayer owner) {
+        this(owner, Set.of());
+    }
+
+    public AssistantBot(ServerPlayer owner, Set<String> takenNamesLowercase) {
         this.ownerUuid = owner.getUUID();
         this.ownerName = owner.getName().getString();
         this.botUuid = UUID.randomUUID();
+        this.botName = formatBotName(ownerName, takenNamesLowercase);
         this.world = (ServerLevel) owner.level();
 
-        GameProfile profile = new GameProfile(botUuid, "[Bot]" + ownerName);
+        GameProfile profile = new GameProfile(botUuid, botName);
         this.botPlayer = new BotPlayer(world.getServer(), world, profile);
+        this.botPlayer.setOnDisconnectCallback(this::onKicked);
 
         Vec3 ownerPos = owner.position();
         this.botPlayer.spawn(
@@ -74,7 +90,36 @@ public class AssistantBot {
         this.pathfinder = new BotPathfinder(this);
         this.botPlayer.setOnLethalDamageCallback(this::onLethalDamage);
 
-        AssistantMod.LOGGER.info("Assistant bot spawned for {} at {}", ownerName, botPlayer.blockPosition());
+        AssistantMod.LOGGER.info("Assistant bot {} spawned for {} at {}", botName, ownerName, botPlayer.blockPosition());
+    }
+
+    /**
+     * Formats a valid, vanilla-{@code /kick}-parseable player name for the bot
+     * ({@code Bot_<owner>}, sanitized to {@code [A-Za-z0-9_]} and capped at 16 characters).
+     */
+    public static String formatBotName(String ownerName) {
+        return formatBotName(ownerName, Set.of());
+    }
+
+    public static String formatBotName(String ownerName, Set<String> takenNamesLowercase) {
+        String raw = (ownerName == null ? "" : ownerName).replaceAll("[^A-Za-z0-9_]", "");
+        if (raw.isEmpty()) {
+            raw = "Player";
+        }
+        int maxOwnerChars = MAX_PLAYER_NAME_LENGTH - BOT_NAME_PREFIX.length();
+        String base = BOT_NAME_PREFIX + (raw.length() > maxOwnerChars ? raw.substring(0, maxOwnerChars) : raw);
+        if (takenNamesLowercase == null || !takenNamesLowercase.contains(base.toLowerCase(Locale.ROOT))) {
+            return base;
+        }
+        for (int suffix = 2; suffix < 100; suffix++) {
+            String suffixStr = "_" + suffix;
+            int prefixLen = Math.min(base.length(), MAX_PLAYER_NAME_LENGTH - suffixStr.length());
+            String candidate = base.substring(0, prefixLen) + suffixStr;
+            if (!takenNamesLowercase.contains(candidate.toLowerCase(Locale.ROOT))) {
+                return candidate;
+            }
+        }
+        return base;
     }
 
     public void tick() {
@@ -246,22 +291,45 @@ public class AssistantBot {
         task.onStart(this);
     }
 
-    public void destroy() {
-        if (currentTask != null) {
-            currentTask.onStop(this);
+    private void onKicked(Component reason) {
+        String reasonText = reason != null ? reason.getString() : "Kicked";
+        AssistantMod.LOGGER.info("Assistant bot {} kicked ({}), dismissing", botName, reasonText);
+        ServerPlayer owner = getOwnerPlayer();
+        if (owner != null && !owner.hasDisconnected()) {
+            owner.sendSystemMessage(Component.literal(
+                    "§e[Assistant] Your bot (" + botName + ") was kicked: " + reasonText), false);
         }
-        if (savedTask != null && savedTask != currentTask) savedTask.onStop(this);
-        savedTask = null;
+        if (!AssistantManager.getInstance().dismiss(ownerUuid, reason)) {
+            destroy(reason);
+        }
+    }
+
+    public void destroy() {
+        destroy(null);
+    }
+
+    public void destroy(@Nullable Component disconnectReason) {
+        if (currentTask != null) {
+            BotTask task = currentTask;
+            currentTask = null;
+            task.onStop(this);
+        }
+        if (savedTask != null) {
+            BotTask saved = savedTask;
+            savedTask = null;
+            saved.onStop(this);
+        }
         if (pathfinder != null) {
             pathfinder.destroy();
             pathfinder = null;
         }
         if (botPlayer != null) {
-            botPlayer.despawn();
+            BotPlayer player = botPlayer;
+            botPlayer = null;
+            player.despawn(disconnectReason);
         }
-        botPlayer = null;
         world = null;
-        AssistantMod.LOGGER.info("Assistant bot for {} destroyed", ownerName);
+        AssistantMod.LOGGER.info("Assistant bot {} (for {}) destroyed", botName, ownerName);
     }
 
     // --- Accessors ---
@@ -270,11 +338,15 @@ public class AssistantBot {
     public ServerLevel getWorld() { return world; }
     public UUID getOwnerUuid() { return ownerUuid; }
     public String getOwnerName() { return ownerName; }
+    public UUID getBotUuid() { return botUuid; }
+    public String getBotName() { return botName; }
+    public NameAndId getOwnerIdentity() { return new NameAndId(ownerUuid, ownerName); }
+    public GameProfile getOwnerFakeProfile() { return new GameProfile(ownerUuid, botName); }
     public BotTask getCurrentTask() { return currentTask; }
     public BotPathfinder getPathfinder() { return pathfinder; }
 
     public ServerPlayer getOwnerPlayer() {
-        return world.getServer().getPlayerList().getPlayer(ownerUuid);
+        return world == null ? null : world.getServer().getPlayerList().getPlayer(ownerUuid);
     }
 
     public Vec3 getPos() { return botPlayer.position(); }

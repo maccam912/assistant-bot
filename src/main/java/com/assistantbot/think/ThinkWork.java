@@ -2,6 +2,7 @@ package com.assistantbot.think;
 
 import com.assistantbot.bot.AssistantBot;
 import com.assistantbot.util.BlockHelper;
+import com.assistantbot.util.ClaimGuard;
 import com.assistantbot.util.InventoryHelper;
 import com.assistantbot.util.LookHelper;
 import com.assistantbot.util.NavigationHelper;
@@ -141,8 +142,10 @@ public final class ThinkWork {
                 bot.getFakePlayer().getBoundingBox().inflate(Math.min(8, config.scanRadius())), e -> e.isAlive()).stream()
                 .sorted(Comparator.comparingDouble(e -> e.distanceToSqr(bot.getFakePlayer()))).limit(16).toList()) {
             BlockPos pos = item.blockPosition();
-            if (withinLeash(bot, config, pos)) offer(candidates, at(item.getItem().is(ItemTags.LOGS) ? "pickup_wood" : "pickup", pos,
-                    item.getUUID().toString()));
+            if (withinLeash(bot, config, pos) && ClaimGuard.canInteractEntity(bot, item)) {
+                offer(candidates, at(item.getItem().is(ItemTags.LOGS) ? "pickup_wood" : "pickup", pos,
+                        item.getUUID().toString()));
+            }
         }
         state.add("terrain", terrain);
         state.addProperty("terrain_format", "Each cell is [world x, world y, world z, block id]. Local moving window; omitted cells are unknown. No template.");
@@ -202,8 +205,8 @@ public final class ThinkWork {
 
     private boolean canPlace(AssistantBot bot, TypesafeConfig config, BlockPos pos) {
         if (!withinLeash(bot, config, pos) || !bot.getWorld().hasChunkAt(pos)
-                || !bot.getWorld().getBlockState(pos).isAir() || !bot.getWorld().getWorldBorder().isWithinBounds(pos)
-                || !bot.getWorld().mayInteract(bot.getFakePlayer(), pos)
+                || !bot.getWorld().getBlockState(pos).isAir()
+                || !ClaimGuard.canPlaceBlock(bot, pos, null, false)
                 || !bot.getWorld().getEntities(bot.getFakePlayer(), new AABB(pos), e -> e.isAlive()).isEmpty()
                 || bot.getFakePlayer().getBoundingBox().intersects(new AABB(pos))) return false;
         for (Direction direction : Direction.values()) {
@@ -215,8 +218,7 @@ public final class ThinkWork {
 
     private boolean canDig(AssistantBot bot, TypesafeConfig config, BlockPos pos) {
         if (!withinLeash(bot, config, pos) || !bot.getWorld().hasChunkAt(pos)
-                || !bot.getWorld().mayInteract(bot.getFakePlayer(), pos)
-                || !bot.getWorld().getWorldBorder().isWithinBounds(pos)) return false;
+                || !ClaimGuard.canBreakBlock(bot, pos, false)) return false;
         BlockState block = bot.getWorld().getBlockState(pos);
         if (block.isAir() || !block.getFluidState().isEmpty() || block.getDestroySpeed(bot.getWorld(), pos) < 0
                 || bot.getWorld().getBlockEntity(pos) != null
@@ -263,7 +265,7 @@ public final class ThinkWork {
         }
         BlockPos pos = new BlockPos(work.x(), work.y(), work.z());
         if (!withinLeash(bot, config, pos) || !bot.getWorld().hasChunkAt(pos)
-                || !bot.getWorld().getWorldBorder().isWithinBounds(pos) || !bot.getWorld().mayInteract(bot.getFakePlayer(), pos)) {
+                || !bot.getWorld().getWorldBorder().isWithinBounds(pos)) {
             return blocked(work, tick, "work outside loaded, permitted area");
         }
         if (work.kind().equals("move")) {
@@ -278,6 +280,7 @@ public final class ThinkWork {
             var entity = bot.getWorld().getEntity(UUID.fromString(work.block()));
             if (!(entity instanceof ItemEntity item) || !item.isAlive()) return record("item no longer available; check inventory");
             if (!withinLeash(bot, config, item.blockPosition())) return "item moved outside work area";
+            if (!ClaimGuard.canInteractEntity(bot, item)) return blocked(work, tick, "item pickup protected by a claim");
             if (bot.getPos().distanceTo(item.position()) > 1.2) return walk(bot, item.blockPosition());
             if (!bot.getFakePlayer().hasLineOfSight(item)) return blocked(work, tick, "item hidden behind a block");
             NavigationHelper.stopMoving(bot);
@@ -310,7 +313,7 @@ public final class ThinkWork {
             breakingTicks += 5;
             if (breakingTicks < BlockHelper.calculateBreakTicks(bot.getFakePlayer(), state, hardness)) return "digging " + work.block();
             pause();
-            boolean removed = bot.getFakePlayer().gameMode.destroyBlock(pos);
+            boolean removed = BlockHelper.breakBlock(bot, pos);
             if (removed && work.kind().equals("dig")) rememberEdit(pos, "minecraft:air");
             return removed ? record("broke " + work.block() + " at " + pos.toShortString()) : blocked(work, tick, "block breaking denied");
         }

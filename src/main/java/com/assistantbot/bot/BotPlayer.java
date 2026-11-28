@@ -1,6 +1,11 @@
 package com.assistantbot.bot;
 
 import com.mojang.authlib.GameProfile;
+import java.util.OptionalInt;
+import java.util.Set;
+import java.util.function.Consumer;
+import net.minecraft.network.DisconnectionDetails;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
 import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.server.MinecraftServer;
@@ -17,9 +22,6 @@ import net.minecraft.world.level.GameType;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.OptionalInt;
-import java.util.Set;
-
 /**
  * A visible bot player entity that appears in the world like a real player.
  * Unlike Fabric API's FakePlayer (which is invisible and server-only), this
@@ -30,6 +32,8 @@ import java.util.Set;
 public class BotPlayer extends ServerPlayer {
 
     private final MinecraftServer mcServer;
+    private @Nullable BotClientConnection botConnection;
+    private boolean despawned;
 
     /**
      * Desired horizontal velocity, set by NavigationHelper at ~4Hz (task tick rate).
@@ -41,8 +45,18 @@ public class BotPlayer extends ServerPlayer {
     /** Callback invoked when damage would have been lethal. Set by AssistantBot. */
     private Runnable onLethalDamageCallback = null;
 
+    /** Callback invoked when the server kicks/disconnects this bot. Set by AssistantBot. */
+    private @Nullable Consumer<Component> onDisconnectCallback = null;
+
     public void setOnLethalDamageCallback(Runnable callback) {
         this.onLethalDamageCallback = callback;
+    }
+
+    public void setOnDisconnectCallback(@Nullable Consumer<Component> callback) {
+        this.onDisconnectCallback = callback;
+        if (this.botConnection != null) {
+            this.botConnection.setOnDisconnectCallback(callback);
+        }
     }
 
     public BotPlayer(MinecraftServer server, ServerLevel world, GameProfile profile) {
@@ -70,12 +84,12 @@ public class BotPlayer extends ServerPlayer {
         ServerLevel world = (ServerLevel) this.level();
         PlayerList playerManager = mcServer.getPlayerList();
 
-        BotClientConnection connection = new BotClientConnection();
+        this.botConnection = new BotClientConnection(this.onDisconnectCallback);
         CommonListenerCookie clientData = CommonListenerCookie.createInitial(this.getGameProfile(), false);
 
         // This is the key call: it registers the player with the server,
         // sends spawn packets to all clients, and sets up entity tracking.
-        playerManager.placeNewPlayer(connection, this, clientData);
+        playerManager.placeNewPlayer(this.botConnection, this, clientData);
 
         // Position the bot after connection setup
         this.teleportTo(world, x, y, z, Set.of(), yaw, pitch, true);
@@ -96,7 +110,27 @@ public class BotPlayer extends ServerPlayer {
      * Remove this bot from the server properly.
      */
     public void despawn() {
-        mcServer.getPlayerList().remove(this);
+        despawn(null);
+    }
+
+    /**
+     * Remove this bot from the server, running vanilla {@code onDisconnect} cleanup
+     * (including Fabric's disconnect event and leave message) when a disconnect reason
+     * is supplied (such as from {@code /kick}).
+     */
+    public void despawn(@Nullable Component disconnectReason) {
+        if (despawned) return;
+        despawned = true;
+        if (botConnection != null) {
+            botConnection.closeSilently();
+        }
+        if (disconnectReason != null && this.connection != null) {
+            this.connection.onDisconnect(new DisconnectionDetails(disconnectReason));
+            return;
+        }
+        if (mcServer.getPlayerList().getPlayer(this.getUUID()) == this) {
+            mcServer.getPlayerList().remove(this);
+        }
     }
 
     // --- Override tick to keep chunk tracking updated and apply movement ---

@@ -10,6 +10,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
@@ -28,14 +29,23 @@ public final class BlockHelper {
 
         BlockState state = world.getBlockState(pos);
         if (state.isAir()) return false;
+        if (!ClaimGuard.canBreakBlock(bot, world, pos, true)) return false;
 
-        // Fire break event, drop loot, remove block
+        BlockEntity blockEntity = world.getBlockEntity(pos);
+        ItemStack heldItem = player.getMainHandItem();
+        ItemStack heldCopy = heldItem.copy();
+        boolean canHarvest = player.hasCorrectToolForDrops(state);
+
+        // Fire break hooks, drop loot, remove block
         state.getBlock().playerWillDestroy(world, pos, state, player);
         boolean removed = world.removeBlock(pos, false);
         if (removed) {
             state.getBlock().destroy(world, pos, state);
-            state.getBlock().playerDestroy(world, player, pos, state,
-                    world.getBlockEntity(pos), player.getMainHandItem().copy());
+            heldItem.mineBlock(world, state, pos, player);
+            if (canHarvest) {
+                state.getBlock().playerDestroy(world, player, pos, state, blockEntity, heldCopy);
+            }
+            ClaimGuard.notifyBlockBroken(bot, world, pos, state, blockEntity);
         }
         return removed;
     }
@@ -45,6 +55,9 @@ public final class BlockHelper {
         ItemStack heldItem = player.getMainHandItem();
 
         if (heldItem.isEmpty() || !(heldItem.getItem() instanceof BlockItem)) {
+            return false;
+        }
+        if (!ClaimGuard.canPlaceBlock(bot, pos, heldItem, true)) {
             return false;
         }
 

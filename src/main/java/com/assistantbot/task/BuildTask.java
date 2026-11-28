@@ -9,6 +9,7 @@ import com.assistantbot.llm.BuildPlanRegistry;
 import com.assistantbot.llm.BuildStructure.BlockEntry;
 import com.assistantbot.llm.BuildStructure.Cell;
 import com.assistantbot.llm.BuildStructure.PlacementGroup;
+import com.assistantbot.util.ClaimGuard;
 import com.assistantbot.util.LookHelper;
 import com.assistantbot.util.NavigationHelper;
 import java.util.*;
@@ -37,6 +38,7 @@ import net.minecraft.world.phys.Vec3;
 public class BuildTask implements BotTask {
 
     private enum BuildPhase { WAITING, CLEARING, PLACING, FINALIZING, DONE }
+    private enum PlacementOutcome { PLACED, BLOCKED_BY_CLAIM, FAILED }
 
     private static final int MAX_RETRIES_PER_BLOCK = 3;
     private static final int WAIT_TICKS = 20; // 20 task-ticks * 5 game ticks = 100 game ticks = 5 seconds
@@ -63,6 +65,8 @@ public class BuildTask implements BotTask {
     private List<Integer> retryQueue;
     private int totalPlaced;
     private int totalSkipped;
+    private final Set<BlockPos> blockedByClaims = new HashSet<>();
+    private boolean loggedClaimBlock;
     private int finalizeBlockIndex;
     private final BuildRateLimiter rateLimiter;
     private BuildUndoSnapshot undoSnapshot;
@@ -195,6 +199,10 @@ public class BuildTask implements BotTask {
             for (int z = clearMin.getZ(); z <= clearMax.getZ(); z++) {
                 BlockPos pos = new BlockPos(x, clearCurrentY, z);
                 if (!world.getBlockState(pos).isAir()) {
+                    if (!ClaimGuard.canBreakBlock(bot, pos, true)) {
+                        recordClaimBlocked(pos);
+                        continue;
+                    }
                     undoSnapshot.capture(pos);
                     world.setBlock(pos, air, Block.UPDATE_ALL);
                     totalCleared++;
@@ -222,6 +230,10 @@ public class BuildTask implements BotTask {
             Cell cell = clearCells.get(clearCellIndex++);
             BlockPos pos = originPos.offset(new Vec3i(cell.x(), cell.y(), cell.z()));
             if (!world.getBlockState(pos).isAir()) {
+                if (!ClaimGuard.canBreakBlock(bot, pos, true)) {
+                    recordClaimBlocked(pos);
+                    continue;
+                }
                 undoSnapshot.capture(pos);
                 world.setBlock(pos, air, Block.UPDATE_ALL);
                 totalCleared++;
@@ -277,19 +289,21 @@ public class BuildTask implements BotTask {
         PlacementGroup group = placementGroups.get(currentOperationIndex);
         BlockEntry first = group.blocks().getFirst();
         BlockPos worldPos = originPos.offset(new Vec3i(first.x(), first.y(), first.z()));
-        boolean placed = attemptPlacementGroupThisTick(bot, group);
+        PlacementOutcome outcome = attemptPlacementGroupThisTick(bot, group);
 
-        if (placed) {
-            totalPlaced += group.blocks().size();
-        } else {
-            int retries = retryCount.getOrDefault(currentOperationIndex, 0);
-            if (retries < MAX_RETRIES_PER_BLOCK) {
-                retryCount.put(currentOperationIndex, retries + 1);
-                retryQueue.add(currentOperationIndex);
-            } else {
-                totalSkipped += group.blocks().size();
-                AssistantMod.LOGGER.warn("Skipping placement group {} at {} after {} retries",
-                        group.id(), worldPos, MAX_RETRIES_PER_BLOCK);
+        switch (outcome) {
+            case PLACED -> totalPlaced += group.blocks().size();
+            case BLOCKED_BY_CLAIM -> { /* recorded in blockedByClaims; do not retry */ }
+            case FAILED -> {
+                int retries = retryCount.getOrDefault(currentOperationIndex, 0);
+                if (retries < MAX_RETRIES_PER_BLOCK) {
+                    retryCount.put(currentOperationIndex, retries + 1);
+                    retryQueue.add(currentOperationIndex);
+                } else {
+                    totalSkipped += group.blocks().size();
+                    AssistantMod.LOGGER.warn("Skipping placement group {} at {} after {} retries",
+                            group.id(), worldPos, MAX_RETRIES_PER_BLOCK);
+                }
             }
         }
 
@@ -301,18 +315,20 @@ public class BuildTask implements BotTask {
         PlacementGroup group = placementGroups.get(blockIdx);
         BlockEntry first = group.blocks().getFirst();
         BlockPos worldPos = originPos.offset(new Vec3i(first.x(), first.y(), first.z()));
-        boolean placed = attemptPlacementGroupThisTick(bot, group);
+        PlacementOutcome outcome = attemptPlacementGroupThisTick(bot, group);
 
-        if (placed) {
-            totalPlaced += group.blocks().size();
-        } else {
-            int retries = retryCount.getOrDefault(blockIdx, 0);
-            if (retries < MAX_RETRIES_PER_BLOCK) {
-                retryCount.put(blockIdx, retries + 1);
-                retryQueue.add(blockIdx);
-            } else {
-                totalSkipped += group.blocks().size();
-                AssistantMod.LOGGER.warn("Permanently skipping placement group {} at {}", group.id(), worldPos);
+        switch (outcome) {
+            case PLACED -> totalPlaced += group.blocks().size();
+            case BLOCKED_BY_CLAIM -> { /* recorded in blockedByClaims; do not retry */ }
+            case FAILED -> {
+                int retries = retryCount.getOrDefault(blockIdx, 0);
+                if (retries < MAX_RETRIES_PER_BLOCK) {
+                    retryCount.put(blockIdx, retries + 1);
+                    retryQueue.add(blockIdx);
+                } else {
+                    totalSkipped += group.blocks().size();
+                    AssistantMod.LOGGER.warn("Permanently skipping placement group {} at {}", group.id(), worldPos);
+                }
             }
         }
     }
@@ -336,10 +352,12 @@ public class BuildTask implements BotTask {
         for (int i = 0; i < blockBudget; i++) {
             if (finalizeBlockIndex >= sortedBlocks.size()) {
                 phase = BuildPhase.DONE;
-                AssistantMod.LOGGER.info("Build complete: {} placed, {} skipped (plan #{})",
-                        totalPlaced, totalSkipped, planId);
+                int blockedCount = blockedByClaims.size();
+                AssistantMod.LOGGER.info("Build complete: {} placed, {} skipped, {} blocked by claims (plan #{})",
+                        totalPlaced, totalSkipped, blockedCount, planId);
                 sendMessage(bot, "§a[Assistant] Build complete! " + totalPlaced + " blocks placed"
                         + (totalCleared > 0 ? ", " + totalCleared + " terrain blocks cleared" : "")
+                        + (blockedCount > 0 ? ", §e" + blockedCount + " blocked by claims§a" : "")
                         + (totalSkipped > 0 ? " (" + totalSkipped + " skipped)" : "")
                         + " — plan #" + planId);
                 return TickResult.COMPLETE;
@@ -347,8 +365,15 @@ public class BuildTask implements BotTask {
 
             BlockEntry entry = sortedBlocks.get(finalizeBlockIndex++);
             BlockPos worldPos = originPos.offset(new Vec3i(entry.x(), entry.y(), entry.z()));
+            if (blockedByClaims.contains(worldPos)) {
+                continue;
+            }
             BlockState current = world.getBlockState(worldPos);
             if (current.isAir()) {
+                continue;
+            }
+            if (!ClaimGuard.canPlaceBlock(bot, worldPos, null, false)) {
+                recordClaimBlocked(worldPos);
                 continue;
             }
 
@@ -360,7 +385,17 @@ public class BuildTask implements BotTask {
         return TickResult.CONTINUE;
     }
 
-    private boolean attemptPlacementGroupThisTick(AssistantBot bot, PlacementGroup group) {
+    private PlacementOutcome attemptPlacementGroupThisTick(AssistantBot bot, PlacementGroup group) {
+        for (BlockEntry member : group.blocks()) {
+            BlockPos memberPos = originPos.offset(new Vec3i(member.x(), member.y(), member.z()));
+            if (!ClaimGuard.canPlaceOrReplaceBlock(bot, memberPos, true)) {
+                for (BlockEntry skipped : group.blocks()) {
+                    recordClaimBlocked(originPos.offset(new Vec3i(skipped.x(), skipped.y(), skipped.z())));
+                }
+                return PlacementOutcome.BLOCKED_BY_CLAIM;
+            }
+        }
+
         BlockEntry entry = group.blocks().getFirst();
         BlockPos worldPos = originPos.offset(new Vec3i(entry.x(), entry.y(), entry.z()));
         Vec3 targetCenter = Vec3.atCenterOf(worldPos);
@@ -378,10 +413,10 @@ public class BuildTask implements BotTask {
         }
 
         LookHelper.lookAt(bot.getFakePlayer(), targetCenter);
-        if (!group.atomic()) {
-            return placeBlockServerEnforced(bot.getWorld(), worldPos, entry.blockId());
-        }
-        return placeAtomicGroup(bot.getWorld(), group);
+        boolean ok = !group.atomic()
+                ? placeBlockServerEnforced(bot.getWorld(), worldPos, entry.blockId())
+                : placeAtomicGroup(bot.getWorld(), group);
+        return ok ? PlacementOutcome.PLACED : PlacementOutcome.FAILED;
     }
 
     /** Install every member before neighbor updates, so doors and beds cannot destroy half of themselves. */
@@ -494,6 +529,15 @@ public class BuildTask implements BotTask {
 
     // --- Helpers ---
 
+    private void recordClaimBlocked(BlockPos pos) {
+        blockedByClaims.add(pos.immutable());
+        if (!loggedClaimBlock) {
+            loggedClaimBlock = true;
+            AssistantMod.LOGGER.info("Build plan #{} encountered protected claim at {}; skipping protected blocks",
+                    planId, pos.toShortString());
+        }
+    }
+
     private void sendMessage(AssistantBot bot, String message) {
         ServerPlayer owner = bot.getOwnerPlayer();
         if (owner != null && !owner.hasDisconnected()) {
@@ -506,19 +550,24 @@ public class BuildTask implements BotTask {
         if (plan == null) {
             return "building: invalid plan #" + planId;
         }
+        int blockedCount = blockedByClaims.size();
+        String blockedSuffix = blockedCount > 0 ? ", " + blockedCount + " blocked by claims" : "";
         return switch (phase) {
             case WAITING -> "building: starting in " + (waitTicksRemaining * 5 / 20) + "s (plan #" + planId + ")";
             case CLEARING -> {
                 int layersTotal = clearMax.getY() - clearMin.getY() + 1;
                 int layersCleared = clearMax.getY() - clearCurrentY;
-                yield "building: clearing area " + layersCleared + "/" + layersTotal + " layers (" + totalCleared + " blocks removed)";
+                yield "building: clearing area " + layersCleared + "/" + layersTotal + " layers ("
+                        + totalCleared + " blocks removed" + blockedSuffix + ")";
             }
             case PLACING -> {
                 int total = sortedBlocks != null ? sortedBlocks.size() : 0;
-                yield "building: " + totalPlaced + "/" + total + " blocks placed (plan #" + planId + ")";
+                yield "building: " + totalPlaced + "/" + total + " blocks placed" + blockedSuffix
+                        + " (plan #" + planId + ")";
             }
             case FINALIZING -> "building: finishing connections and orientations (plan #" + planId + ")";
-            case DONE -> "building: complete (" + totalPlaced + " placed, " + totalSkipped + " skipped)";
+            case DONE -> "building: complete (" + totalPlaced + " placed, " + totalSkipped + " skipped"
+                    + blockedSuffix + ")";
         };
     }
 }

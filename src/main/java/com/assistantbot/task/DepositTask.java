@@ -1,10 +1,13 @@
 package com.assistantbot.task;
 
 import com.assistantbot.bot.AssistantBot;
+import com.assistantbot.util.ClaimGuard;
 import com.assistantbot.util.InventoryHelper;
 import com.assistantbot.util.LookHelper;
 import com.assistantbot.util.NavigationHelper;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Container;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.phys.Vec3;
@@ -72,6 +75,15 @@ public class DepositTask implements BotTask {
         if (!(blockEntity instanceof Container container)) {
             return TickResult.FAILED;
         }
+        if (!ClaimGuard.canInteractBlock(bot, containerPos, true)) {
+            ServerPlayer owner = bot.getOwnerPlayer();
+            if (owner != null && !owner.hasDisconnected()) {
+                owner.sendSystemMessage(Component.literal(
+                        "§c[Assistant] Cannot deposit into container at " + containerPos.toShortString()
+                        + " — protected by a claim."));
+            }
+            return TickResult.FAILED;
+        }
 
         InventoryHelper.depositAll(bot.getFakePlayer(), container);
         phase = DepositPhase.DONE;
@@ -88,7 +100,7 @@ public class DepositTask implements BotTask {
                 for (int z = -SEARCH_RADIUS; z <= SEARCH_RADIUS; z++) {
                     BlockPos pos = botPos.offset(x, y, z);
                     BlockEntity be = bot.getWorld().getBlockEntity(pos);
-                    if (be instanceof Container) {
+                    if (be instanceof Container && ClaimGuard.canInteractBlock(bot, pos, true)) {
                         double dist = botPos.distSqr(pos);
                         if (dist < nearestDist) {
                             nearestDist = dist;

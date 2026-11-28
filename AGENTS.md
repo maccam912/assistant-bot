@@ -16,7 +16,7 @@ The bot is driven by a tick-based state machine and supports task interrupts
 - **ThinkTask** / `com.assistantbot.think` — TypeSafe System One fan-out decisions,
   bounded owner chat memory, persistent session goals/instructions, freeform block work, async requests polled on the server thread.
 - **Utilities**: NavigationHelper (movement), LookHelper (yaw/pitch), InventoryHelper
-  (equip/deposit), BlockHelper (break/place)
+  (equip/deposit), BlockHelper (break/place), ClaimGuard (claim & spawn protection checks)
 
 ## Build
 
@@ -31,7 +31,8 @@ Output jar: `build/libs/assistant-bot-<version>.jar`
 | Command | Description |
 |---------|-------------|
 | `/assistant summon` | Spawn your personal bot |
-| `/assistant dismiss` | Remove your bot |
+| `/assistant dismiss [target\|all]` | Remove your bot, a named/offline owner's bot (by owner name, `Bot_<owner>`, or UUID), or `all` (ops/console/RCON). `/assistant <player> dismiss` also works when `<player>` is offline, and vanilla `/kick Bot_<owner>` cleanly dismisses the bot |
+| `/assistant list` | List all active bots (`Bot_<owner>`), whether their owner is online/offline, task status, and position |
 | `/assistant follow` / `come` | Bot follows you |
 | `/assistant stop` | Bot goes idle |
 | `/assistant think` | Start TypeSafe reactive mode (default: follow; owner chat changes goals) |
@@ -69,6 +70,7 @@ right-click (`UseItemCallback`); clicks are caught in `clicked` and dispatched t
   chat can change goals during combat. Protect mode also reacts locally to recent owner attacks. Goal/action/work/material/reply/target/threat questions run in one
   TypeSafe request. See [setup and behavior](docs/typesafe-think.md).
 - **Think work is freeform** — Terrain/inventory snapshots supply bounded place/dig/pickup/move/craft choices. No build template or OpenRouter planner. Resource gathering retains the project; completion/release clears it.
+- **Owner-attributed claim protection** — `ClaimGuard` checks vanilla world border & spawn protection, Patbox's Common Protection API (bundled via JiJ, automatically integrating Flan, GOML, FTB Chunks, etc.), and standard Fabric player events (`PlayerBlockBreakEvents`, `UseBlockCallback`, `AttackEntityCallback`) under the owner's UUID/name (online or offline). Builds and undos skip protected blocks and report how many were blocked.
 - **Server-side only** — All logic runs on the logical server. Works in singleplayer
   (which has an embedded server) and dedicated servers.
 - **ServerPlayer-style actor** — `BotPlayer` extends Minecraft's `ServerPlayer`
@@ -80,6 +82,7 @@ right-click (`UseItemCallback`); clicks are caught in `clicked` and dispatched t
 - Minecraft 26.2
 - Fabric Loader ≥0.19.3
 - Fabric API (commands, lifecycle/player events)
+- Common Protection API 2.0.0 (JiJ)
 - Java 25
 
 ## Inspiration

@@ -20,7 +20,7 @@ run/
 
 # Fabric API JAR extraction artifacts (from loom/remapping)
 LICENSE-fabric-*
-META-INF/
+/META-INF/
 assets/
 net/
 fabric-*.mixins.json

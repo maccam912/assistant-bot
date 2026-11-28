@@ -1,6 +1,7 @@
 package com.assistantbot.task;
 
 import com.assistantbot.bot.AssistantBot;
+import com.assistantbot.util.ClaimGuard;
 import com.assistantbot.util.InventoryHelper;
 import com.assistantbot.util.LookHelper;
 import com.assistantbot.util.NavigationHelper;
@@ -67,7 +68,8 @@ public class CombatTask implements BotTask {
 
     private TickResult tickScanning(AssistantBot bot) {
         // If we already have a living target (e.g., pre-identified attacker), skip scan
-        if (targetEntity != null && targetEntity.isAlive()) {
+        if (targetEntity != null && targetEntity.isAlive()
+                && ClaimGuard.canDamageEntity(bot, targetEntity, false)) {
             phase = CombatPhase.APPROACHING;
             return TickResult.CONTINUE;
         }
@@ -143,6 +145,11 @@ public class CombatTask implements BotTask {
         LookHelper.lookAt(bot.getFakePlayer(), targetPos.add(0, targetEntity.getBbHeight() / 2, 0));
 
         if (attackCooldown <= 0) {
+            if (!ClaimGuard.canDamageEntity(bot, targetEntity, true)) {
+                targetEntity = null;
+                phase = CombatPhase.SCANNING;
+                return TickResult.CONTINUE;
+            }
             bot.getFakePlayer().attack(targetEntity);
             attackCooldown = ATTACK_COOLDOWN_TICKS;
         } else {
@@ -166,7 +173,7 @@ public class CombatTask implements BotTask {
         );
 
         List<Monster> hostiles = bot.getWorld().getEntitiesOfClass(
-                Monster.class, searchBox, Entity::isAlive
+                Monster.class, searchBox, e -> e.isAlive() && ClaimGuard.canDamageEntity(bot, e, false)
         );
 
         return hostiles.stream()

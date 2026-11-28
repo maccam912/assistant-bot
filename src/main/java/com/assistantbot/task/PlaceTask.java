@@ -2,12 +2,15 @@ package com.assistantbot.task;
 
 import com.assistantbot.bot.AssistantBot;
 import com.assistantbot.util.BlockHelper;
+import com.assistantbot.util.ClaimGuard;
 import com.assistantbot.util.InventoryHelper;
 import com.assistantbot.util.LookHelper;
 import com.assistantbot.util.NavigationHelper;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.phys.Vec3;
 
@@ -33,6 +36,12 @@ public class PlaceTask implements BotTask {
 
     @Override
     public TickResult tick(AssistantBot bot) {
+        if (phase != PlacePhase.DONE && !ClaimGuard.canPlaceBlock(bot, targetPos, null, false)) {
+            NavigationHelper.stopMoving(bot);
+            bot.getPathfinder().clearPath();
+            notifyBlocked(bot);
+            return TickResult.FAILED;
+        }
         return switch (phase) {
             case APPROACHING -> tickApproaching(bot);
             case EQUIPPING   -> tickEquipping(bot);
@@ -72,6 +81,10 @@ public class PlaceTask implements BotTask {
 
     private TickResult tickPlacing(AssistantBot bot) {
         LookHelper.lookAt(bot.getFakePlayer(), Vec3.atCenterOf(targetPos));
+        if (!ClaimGuard.canPlaceBlock(bot, targetPos, bot.getFakePlayer().getMainHandItem(), true)) {
+            notifyBlocked(bot);
+            return TickResult.FAILED;
+        }
         boolean placed = BlockHelper.placeBlock(bot, targetPos);
 
         if (placed) {
@@ -80,6 +93,14 @@ public class PlaceTask implements BotTask {
         }
 
         return TickResult.FAILED;
+    }
+
+    private void notifyBlocked(AssistantBot bot) {
+        ServerPlayer owner = bot.getOwnerPlayer();
+        if (owner != null && !owner.hasDisconnected()) {
+            owner.sendSystemMessage(Component.literal(
+                    "§c[Assistant] Cannot place at " + targetPos.toShortString() + " — protected by a claim."));
+        }
     }
 
     @Override

@@ -2,6 +2,7 @@ package com.assistantbot.task;
 
 import com.assistantbot.bot.AssistantBot;
 import com.assistantbot.think.*;
+import com.assistantbot.util.ClaimGuard;
 import com.assistantbot.util.InventoryHelper;
 import com.assistantbot.util.LookHelper;
 import com.assistantbot.util.NavigationHelper;
@@ -131,6 +132,11 @@ public final class ThinkTask implements BotTask {
             walk(bot, bot.getPos().add(away.normalize().scale(6)), 1, NavigationHelper.SPRINT_SPEED);
             return;
         }
+        if (!ClaimGuard.canDamageEntity(bot, target, false)) {
+            stopMovement(bot);
+            outcome = "target protected by a claim";
+            return;
+        }
         // Never attack players, pets, passive mobs, through walls, or outside melee range.
         if (bot.getPos().distanceTo(target.position()) > 3) {
             walk(bot, target.position(), 2.5, NavigationHelper.SPRINT_SPEED);
@@ -140,6 +146,10 @@ public final class ThinkTask implements BotTask {
         LookHelper.lookAt(bot.getFakePlayer(), target.position().add(0, target.getBbHeight() / 2, 0));
         long tick = bot.getWorld().getGameTime();
         if (tick >= nextAttackTick) {
+            if (!ClaimGuard.canDamageEntity(bot, target, true)) {
+                outcome = "target protected by a claim";
+                return;
+            }
             InventoryHelper.equipBestWeapon(bot.getFakePlayer());
             bot.getFakePlayer().attack(target);
             nextAttackTick = tick + 20;

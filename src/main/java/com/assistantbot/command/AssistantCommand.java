@@ -18,13 +18,19 @@ import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.ArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.Collectors;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
@@ -36,20 +42,26 @@ import net.minecraft.server.level.ServerPlayer;
 /**
  * Brigadier command tree for /assistant.
  *
- * Every subcommand may be prefixed with an optional online player name so the
+ * Every subcommand may be prefixed with an optional player name so the
  * command can be issued on someone else's behalf (e.g. from rcon/console, or to
  * help a player who has trouble typing). When the name is omitted, the command
- * acts as the executing player.
+ * acts as the executing player. Commands that operate on an already-summoned bot
+ * (such as {@code dismiss}, {@code stop}, {@code status}, and {@code undo}) also
+ * resolve offline owners by name, bot name ({@code Bot_<owner>}), or UUID.
  *
  *   /assistant summon                   — spawn your personal bot
+ *   /assistant dismiss [target|all]     — remove your bot, a named/offline owner's bot, or all bots
+ *   /assistant list                     — list all active bots (online & offline owners)
  *   /assistant <player> summon          — spawn <player>'s bot, for them
+ *   /assistant <player> dismiss         — remove <player>'s bot (works even if <player> is offline)
  *   /assistant <player> follow | come   — <player>'s bot follows <player>
  *   /assistant <player> build <desc>    — plan + auto-execute for <player>
  *   ... and so on for every subcommand below.
  *
  * Subcommands:
  *   summon                  — spawn the bot
- *   dismiss                 — remove the bot
+ *   dismiss [target|all]    — remove the bot (supports offline owners & "all" for ops/console)
+ *   list                    — list all active bots
  *   follow | come           — bot follows the target player
  *   stop                    — bot goes idle
  *   undo                    — restore the world from before the latest build
@@ -68,11 +80,12 @@ public class AssistantCommand {
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         // The subcommand tree is attached twice: once directly under /assistant
-        // (acts as the executing player) and once behind an optional leading
-        // player-name argument (acts on that player's behalf).
+        // (acts as the executing player, plus root-only list and dismiss <target|all>)
+        // and once behind an optional leading player-name argument (acts on that
+        // player's behalf, with offline owner fallback for existing-bot commands).
         dispatcher.register(
-            subcommands(Commands.literal("assistant"))
-                .then(subcommands(Commands.argument("player", EntityArgument.player())))
+            subcommands(Commands.literal("assistant"), true)
+                .then(subcommands(Commands.argument("player", EntityArgument.player()), false))
         );
     }
 
@@ -81,12 +94,21 @@ public class AssistantCommand {
      * so the same tree can hang off both the root literal and the optional
      * {@code <player>} argument node.
      */
-    private static <T extends ArgumentBuilder<CommandSourceStack, T>> T subcommands(T parent) {
+    private static <T extends ArgumentBuilder<CommandSourceStack, T>> T subcommands(T parent, boolean isRoot) {
+        var dismissNode = Commands.literal("dismiss")
+                .executes(AssistantCommand::dismiss);
+        if (isRoot) {
+            dismissNode = dismissNode
+                    .then(Commands.argument("target", StringArgumentType.greedyString())
+                        .suggests(AssistantCommand::suggestActiveBots)
+                        .executes(AssistantCommand::dismissTarget));
+            parent = parent.then(Commands.literal("list")
+                    .executes(AssistantCommand::listBots));
+        }
         return parent
                 .then(Commands.literal("summon")
                     .executes(AssistantCommand::summon))
-                .then(Commands.literal("dismiss")
-                    .executes(AssistantCommand::dismiss))
+                .then(dismissNode)
                 .then(Commands.literal("follow")
                     .executes(AssistantCommand::follow))
                 .then(Commands.literal("come")
@@ -142,11 +164,11 @@ public class AssistantCommand {
     }
 
     /**
-     * Resolves the player a command should act on. If a {@code <player>} name was
-     * given it must match a single online player; otherwise the command acts as
-     * the executing player. Returns {@code null} (after sending an error) when the
-     * named player can't be found, or when no name was given and there is no
-     * executing player (e.g. run from rcon/console).
+     * Resolves an online player that a command should act on. If a {@code <player>}
+     * argument was given it must match a single online player; otherwise the command
+     * acts as the executing player. Returns {@code null} (after sending an error)
+     * when the named player can't be found, or when no name was given and there is
+     * no executing player (e.g. run from rcon/console).
      */
     private static ServerPlayer resolveTarget(CommandContext<CommandSourceStack> ctx) {
         try {
@@ -166,20 +188,188 @@ public class AssistantCommand {
         }
     }
 
+    /**
+     * Extracts the raw input text for a named Brigadier argument node, allowing
+     * commands to fall back to offline owner-name lookup when {@link EntityArgument}
+     * cannot find an online player.
+     */
+    static String extractRawArgument(CommandContext<?> ctx, String argName) {
+        String input = ctx.getInput();
+        for (ParsedCommandNode<?> node : ctx.getNodes()) {
+            if (argName.equals(node.getNode().getName())) {
+                String raw = node.getRange().get(input);
+                return raw == null ? null : raw.trim();
+            }
+        }
+        return null;
+    }
+
+    private static CompletableFuture<Suggestions> suggestActiveBots(
+            CommandContext<CommandSourceStack> ctx, SuggestionsBuilder builder) {
+        String remaining = builder.getRemaining().toLowerCase(Locale.ROOT);
+        if (Commands.hasPermission(Commands.LEVEL_GAMEMASTERS).test(ctx.getSource())
+                && "all".startsWith(remaining)) {
+            builder.suggest("all");
+        }
+        for (AssistantBot bot : AssistantManager.getInstance().getAllBots()) {
+            if (bot.getOwnerName().toLowerCase(Locale.ROOT).startsWith(remaining)) {
+                builder.suggest(bot.getOwnerName());
+            }
+            if (bot.getBotName().toLowerCase(Locale.ROOT).startsWith(remaining)) {
+                builder.suggest(bot.getBotName());
+            }
+        }
+        return builder.buildFuture();
+    }
+
+    private static String activeBotsHint() {
+        List<AssistantBot> bots = AssistantManager.getInstance().getAllBots();
+        if (bots.isEmpty()) return "";
+        String names = bots.stream().map(AssistantBot::getOwnerName).collect(Collectors.joining(", "));
+        return " Active bots: " + names;
+    }
+
     private static int summon(CommandContext<CommandSourceStack> ctx) {
         ServerPlayer player = resolveTarget(ctx);
         if (player == null) return 0;
 
         BotActions.summon(player);
+        if (ctx.getSource().getPlayer() != player) {
+            ctx.getSource().sendSuccess(
+                    () -> Component.literal("§a[Assistant] Summoned bot for " + player.getName().getString() + "."),
+                    false);
+        }
         return 1;
     }
 
     private static int dismiss(CommandContext<CommandSourceStack> ctx) {
-        ServerPlayer player = resolveTarget(ctx);
-        if (player == null) return 0;
+        String rawPlayer = extractRawArgument(ctx, "player");
+        if (rawPlayer != null) {
+            AssistantBot bot = findBotForPlayerArgument(ctx, rawPlayer);
+            if (bot == null) {
+                if (rawPlayer.equalsIgnoreCase("all")
+                        && Commands.hasPermission(Commands.LEVEL_GAMEMASTERS).test(ctx.getSource())) {
+                    return dismissAll(ctx);
+                }
+                ctx.getSource().sendFailure(Component.literal(
+                        "[Assistant] No active bot found for '" + rawPlayer + "'." + activeBotsHint()));
+                return 0;
+            }
+            dismissBot(ctx, bot);
+            return 1;
+        }
 
-        BotActions.dismiss(player);
+        ServerPlayer self = ctx.getSource().getPlayer();
+        if (self == null) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Assistant] Specify a player/bot name or 'all': /assistant dismiss <player|all> "
+                    + "or /assistant <player> dismiss." + activeBotsHint()));
+            return 0;
+        }
+
+        AssistantBot bot = AssistantManager.getInstance().getBot(self.getUUID());
+        if (bot == null) {
+            ctx.getSource().sendFailure(Component.literal("[Assistant] No bot to dismiss."));
+            return 0;
+        }
+        dismissBot(ctx, bot);
         return 1;
+    }
+
+    private static int dismissTarget(CommandContext<CommandSourceStack> ctx) {
+        String target = StringArgumentType.getString(ctx, "target").trim();
+        AssistantBot bot = AssistantManager.getInstance().findBot(target);
+        if (bot == null) {
+            if (target.equalsIgnoreCase("all")) {
+                if (Commands.hasPermission(Commands.LEVEL_GAMEMASTERS).test(ctx.getSource())) {
+                    return dismissAll(ctx);
+                }
+                ctx.getSource().sendFailure(Component.literal(
+                        "[Assistant] Only operators/console can dismiss all bots."));
+                return 0;
+            }
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Assistant] No active bot found for '" + target + "'." + activeBotsHint()));
+            return 0;
+        }
+
+        dismissBot(ctx, bot);
+        return 1;
+    }
+
+    private static int dismissAll(CommandContext<CommandSourceStack> ctx) {
+        List<AssistantBot> removed = AssistantManager.getInstance().dismissAll();
+        if (removed.isEmpty()) {
+            ctx.getSource().sendSuccess(
+                    () -> Component.literal("§e[Assistant] No active bots to dismiss."), false);
+            return 0;
+        }
+
+        ServerPlayer caller = ctx.getSource().getPlayer();
+        var server = ctx.getSource().getServer();
+        if (server != null) {
+            for (AssistantBot bot : removed) {
+                ServerPlayer owner = server.getPlayerList().getPlayer(bot.getOwnerUuid());
+                if (owner != null && owner != caller && !owner.hasDisconnected()) {
+                    owner.sendSystemMessage(Component.literal("§e[Assistant] Your bot was dismissed."), false);
+                }
+            }
+        }
+
+        String owners = removed.stream()
+                .map(AssistantBot::getOwnerName)
+                .collect(Collectors.joining(", "));
+        int count = removed.size();
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "§a[Assistant] Dismissed " + count + " bot" + (count == 1 ? "" : "s") + ": " + owners + "."),
+                false);
+        return count;
+    }
+
+    private static void dismissBot(CommandContext<CommandSourceStack> ctx, AssistantBot bot) {
+        String ownerName = bot.getOwnerName();
+        ServerPlayer owner = bot.getOwnerPlayer();
+        boolean ownerOnline = owner != null && !owner.hasDisconnected();
+        ServerPlayer caller = ctx.getSource().getPlayer();
+
+        AssistantManager.getInstance().dismiss(bot.getOwnerUuid());
+
+        if (caller != null && caller.getUUID().equals(bot.getOwnerUuid())) {
+            ctx.getSource().sendSuccess(() -> Component.literal("§a[Assistant] Bot dismissed."), false);
+            return;
+        }
+
+        String suffix = ownerOnline ? "" : " (owner offline)";
+        ctx.getSource().sendSuccess(
+                () -> Component.literal("§a[Assistant] Dismissed " + ownerName + "'s bot" + suffix + "."),
+                false);
+        if (ownerOnline) {
+            owner.sendSystemMessage(Component.literal("§e[Assistant] Your bot was dismissed."), false);
+        }
+    }
+
+    private static int listBots(CommandContext<CommandSourceStack> ctx) {
+        List<AssistantBot> bots = AssistantManager.getInstance().getAllBots();
+        if (bots.isEmpty()) {
+            ctx.getSource().sendSuccess(
+                    () -> Component.literal("§e[Assistant] No active bots."), false);
+            return 0;
+        }
+
+        StringBuilder sb = new StringBuilder("§b[Assistant] Active bots (").append(bots.size()).append("):");
+        for (AssistantBot bot : bots) {
+            ServerPlayer owner = bot.getOwnerPlayer();
+            boolean online = owner != null && !owner.hasDisconnected();
+            BlockPos pos = bot.getBlockPos();
+            sb.append("\n  §f").append(bot.getBotName())
+              .append(" §7(owner: ").append(bot.getOwnerName())
+              .append(online ? ", §aonline§7)" : ", offline)")
+              .append(" §f— ").append(bot.getStatusString())
+              .append(" | Pos: ").append(pos.toShortString());
+        }
+        String output = sb.toString();
+        ctx.getSource().sendSuccess(() -> Component.literal(output), false);
+        return bots.size();
     }
 
     private static int follow(CommandContext<CommandSourceStack> ctx) {
@@ -187,14 +377,31 @@ public class AssistantCommand {
         if (player == null) return 0;
 
         BotActions.follow(player);
+        if (ctx.getSource().getPlayer() != player) {
+            ctx.getSource().sendSuccess(
+                    () -> Component.literal("§a[Assistant] " + player.getName().getString() + "'s bot is now following them."),
+                    false);
+        }
         return 1;
     }
 
     private static int stop(CommandContext<CommandSourceStack> ctx) {
-        ServerPlayer player = resolveTarget(ctx);
-        if (player == null) return 0;
+        AssistantBot bot = requireBot(ctx);
+        if (bot == null) return 0;
 
-        BotActions.stop(player);
+        bot.setTask(new IdleTask());
+        ServerPlayer caller = ctx.getSource().getPlayer();
+        if (caller != null && caller.getUUID().equals(bot.getOwnerUuid())) {
+            ctx.getSource().sendSuccess(() -> Component.literal("§a[Assistant] Stopping."), false);
+        } else {
+            String ownerName = bot.getOwnerName();
+            ctx.getSource().sendSuccess(
+                    () -> Component.literal("§a[Assistant] Stopped " + ownerName + "'s bot."), false);
+            ServerPlayer owner = bot.getOwnerPlayer();
+            if (owner != null && !owner.hasDisconnected()) {
+                owner.sendSystemMessage(Component.literal("§a[Assistant] Stopping."), false);
+            }
+        }
         return 1;
     }
 
@@ -247,10 +454,17 @@ public class AssistantCommand {
     }
 
     private static int undo(CommandContext<CommandSourceStack> ctx) {
-        ServerPlayer player = resolveTarget(ctx);
-        if (player == null) return 0;
+        AssistantBot bot = requireBot(ctx);
+        if (bot == null) return 0;
 
-        BotActions.undo(player);
+        int changedPositions = bot.undoLatestBuild();
+        if (changedPositions < 0) {
+            ctx.getSource().sendSuccess(
+                    () -> Component.literal("§e[Assistant] There is no recent build to undo."), false);
+            return 1;
+        }
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "§a[Assistant] Undoing the latest build (" + changedPositions + " changed blocks)..."), false);
         return 1;
     }
 
@@ -530,18 +744,61 @@ public class AssistantCommand {
     }
 
     private static int status(CommandContext<CommandSourceStack> ctx) {
-        ServerPlayer player = resolveTarget(ctx);
-        if (player == null) return 0;
+        AssistantBot bot = requireBot(ctx);
+        if (bot == null) return 0;
 
-        BotActions.status(player);
+        String status = bot.getStatusString();
+        BlockPos pos = bot.getBlockPos();
+        ServerPlayer caller = ctx.getSource().getPlayer();
+        String prefix = (caller != null && caller.getUUID().equals(bot.getOwnerUuid()))
+                ? "§b[Assistant] Status: "
+                : "§b[Assistant] " + bot.getOwnerName() + "'s bot — Status: ";
+        ctx.getSource().sendSuccess(
+                () -> Component.literal(prefix + status + " | Pos: " + pos.toShortString()), false);
         return 1;
     }
 
-    private static AssistantBot requireBot(CommandContext<CommandSourceStack> ctx) {
-        ServerPlayer player = resolveTarget(ctx);
-        if (player == null) return null;
+    /**
+     * Resolves an active bot for a command that takes an optional leading {@code <player>}
+     * argument. Tries the online player first, then falls back to matching active bots by
+     * offline owner name, bot name ({@code Bot_<owner>}), or UUID.
+     */
+    private static AssistantBot findBotForPlayerArgument(
+            CommandContext<CommandSourceStack> ctx, String rawPlayer) {
+        if (ctx.getSource().getServer() != null) {
+            try {
+                ServerPlayer online = EntityArgument.getPlayer(ctx, "player");
+                AssistantBot bot = AssistantManager.getInstance().getBot(online.getUUID());
+                if (bot != null) return bot;
+                // In case the selector matched the BotPlayer entity itself.
+                return AssistantManager.getInstance().findBot(online.getUUID().toString());
+            } catch (CommandSyntaxException | IllegalArgumentException offlineOrUnmatched) {
+                // Fall through to offline owner/bot lookup below.
+            }
+        }
+        return AssistantManager.getInstance().findBot(rawPlayer);
+    }
 
-        AssistantBot bot = AssistantManager.getInstance().getBot(player.getUUID());
+    private static AssistantBot requireBot(CommandContext<CommandSourceStack> ctx) {
+        String rawPlayer = extractRawArgument(ctx, "player");
+        if (rawPlayer != null) {
+            AssistantBot bot = findBotForPlayerArgument(ctx, rawPlayer);
+            if (bot == null) {
+                ctx.getSource().sendFailure(Component.literal(
+                        "[Assistant] No active bot found for '" + rawPlayer + "'." + activeBotsHint()));
+            }
+            return bot;
+        }
+
+        ServerPlayer self = ctx.getSource().getPlayer();
+        if (self == null) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Assistant] No player context. From console/rcon, name a player: "
+                    + "/assistant <player> <command>" + activeBotsHint()));
+            return null;
+        }
+
+        AssistantBot bot = AssistantManager.getInstance().getBot(self.getUUID());
         if (bot == null) {
             ctx.getSource().sendSuccess(
                     () -> Component.literal("§c[Assistant] No bot summoned. Use /assistant summon first."),

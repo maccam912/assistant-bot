@@ -13,12 +13,20 @@ base {
 repositories {
     // Fabric maven is added by Loom automatically
     mavenCentral()
+    maven {
+        name = "Nucleoid"
+        url = "https://maven.nucleoid.xyz/"
+        content {
+            includeGroup "eu.pb4"
+        }
+    }
 }
 
 dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+    implementation include("eu.pb4:common-protection-api:${project.common_protection_api_version}")
 
     testImplementation "org.junit.jupiter:junit-jupiter:5.13.4"
     testImplementation "org.junit.platform:junit-platform-launcher:1.13.4"
