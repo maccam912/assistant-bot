@@ -49,7 +49,7 @@ import net.minecraft.server.level.ServerPlayer;
  * (such as {@code dismiss}, {@code stop}, {@code status}, and {@code undo}) also
  * resolve offline owners by name, bot name ({@code Bot_<owner>}), or UUID.
  *
- *   /assistant summon                   — spawn your personal bot
+ *   /assistant summon                   — spawn your personal bot (one per player)
  *   /assistant dismiss [target|all]     — remove your bot, a named/offline owner's bot, or all bots
  *   /assistant list                     — list all active bots (online & offline owners)
  *   /assistant <player> summon          — spawn <player>'s bot, for them
@@ -233,13 +233,40 @@ public class AssistantCommand {
         ServerPlayer player = resolveTarget(ctx);
         if (player == null) return 0;
 
-        BotActions.summon(player);
-        if (ctx.getSource().getPlayer() != player) {
-            ctx.getSource().sendSuccess(
-                    () -> Component.literal("§a[Assistant] Summoned bot for " + player.getName().getString() + "."),
-                    false);
+        boolean onBehalf = ctx.getSource().getPlayer() != player;
+        String name = player.getName().getString();
+        BotActions.SummonResult result = BotActions.summon(player, reason -> {
+            if (onBehalf) {
+                ctx.getSource().sendFailure(Component.literal(
+                        "[Assistant] " + name + "'s bot couldn't join the server: " + reason.getString()));
+            }
+        });
+        switch (result) {
+            case TARGET_IS_BOT -> ctx.getSource().sendFailure(Component.literal(
+                    "[Assistant] " + name + " is an assistant bot. Bots can't summon bots."));
+            case SUMMONED -> {
+                if (onBehalf) {
+                    ctx.getSource().sendSuccess(
+                            () -> Component.literal("§a[Assistant] Summoned bot for " + name + "."), false);
+                }
+            }
+            case SUMMONING -> {
+                if (onBehalf) {
+                    ctx.getSource().sendSuccess(
+                            () -> Component.literal("§a[Assistant] Summoning bot for " + name + "..."), false);
+                }
+            }
+            case ALREADY_HAS_BOT -> {
+                if (onBehalf) {
+                    AssistantBot existing = AssistantManager.getInstance().getBot(player.getUUID());
+                    String botName = existing != null ? existing.getBotName() : "a bot on its way";
+                    ctx.getSource().sendFailure(Component.literal(
+                            "[Assistant] " + name + " already has " + botName + ". Dismiss it first."));
+                }
+            }
+            case FAILED -> { /* reported through the failure callback above */ }
         }
-        return 1;
+        return result == BotActions.SummonResult.SUMMONED || result == BotActions.SummonResult.SUMMONING ? 1 : 0;
     }
 
     private static int dismiss(CommandContext<CommandSourceStack> ctx) {
@@ -299,14 +326,26 @@ public class AssistantCommand {
 
     private static int dismissAll(CommandContext<CommandSourceStack> ctx) {
         List<AssistantBot> removed = AssistantManager.getInstance().dismissAll();
+        var server = ctx.getSource().getServer();
+        // Also clear bot players the mod lost track of (e.g. left over from a failed spawn).
+        List<String> leftovers = server != null
+                ? AssistantManager.getInstance().removeUntrackedBotPlayers(server)
+                : List.of();
+        if (!leftovers.isEmpty()) {
+            int leftoverCount = leftovers.size();
+            ctx.getSource().sendSuccess(() -> Component.literal(
+                    "§a[Assistant] Removed " + leftoverCount + " untracked bot player"
+                    + (leftoverCount == 1 ? "" : "s") + ": " + String.join(", ", leftovers) + "."), false);
+        }
         if (removed.isEmpty()) {
-            ctx.getSource().sendSuccess(
-                    () -> Component.literal("§e[Assistant] No active bots to dismiss."), false);
-            return 0;
+            if (leftovers.isEmpty()) {
+                ctx.getSource().sendSuccess(
+                        () -> Component.literal("§e[Assistant] No active bots to dismiss."), false);
+            }
+            return leftovers.size();
         }
 
         ServerPlayer caller = ctx.getSource().getPlayer();
-        var server = ctx.getSource().getServer();
         if (server != null) {
             for (AssistantBot bot : removed) {
                 ServerPlayer owner = server.getPlayerList().getPlayer(bot.getOwnerUuid());
@@ -323,7 +362,7 @@ public class AssistantCommand {
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "§a[Assistant] Dismissed " + count + " bot" + (count == 1 ? "" : "s") + ": " + owners + "."),
                 false);
-        return count;
+        return count + leftovers.size();
     }
 
     private static void dismissBot(CommandContext<CommandSourceStack> ctx, AssistantBot bot) {
@@ -350,6 +389,17 @@ public class AssistantCommand {
 
     private static int listBots(CommandContext<CommandSourceStack> ctx) {
         List<AssistantBot> bots = AssistantManager.getInstance().getAllBots();
+        var server = ctx.getSource().getServer();
+        List<String> untracked = server == null ? List.of()
+                : AssistantManager.getInstance().findUntrackedBotPlayers(server).stream()
+                        .map(p -> p.getName().getString())
+                        .toList();
+        if (!untracked.isEmpty()) {
+            String names = String.join(", ", untracked);
+            ctx.getSource().sendSuccess(() -> Component.literal(
+                    "§e[Assistant] Untracked bot players (" + untracked.size() + "): " + names
+                    + ". Remove them with /assistant dismiss all or /kick."), false);
+        }
         if (bots.isEmpty()) {
             ctx.getSource().sendSuccess(
                     () -> Component.literal("§e[Assistant] No active bots."), false);
@@ -480,8 +530,10 @@ public class AssistantCommand {
         ServerPlayer player = resolveTarget(ctx);
         if (player == null) return 0;
 
-        BotRemoteItem.giveTo(player);
-        ctx.getSource().sendSuccess(() -> Component.literal("§a[Assistant] Bot Remote added to your inventory."), false);
+        boolean gaveRemote = BotRemoteItem.giveTo(player);
+        ctx.getSource().sendSuccess(() -> Component.literal(gaveRemote
+                ? "§a[Assistant] Bot Remote added to your inventory."
+                : "§e[Assistant] You already have a Bot Remote in your inventory."), false);
         return 1;
     }
 

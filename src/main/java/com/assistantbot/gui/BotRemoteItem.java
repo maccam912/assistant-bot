@@ -51,16 +51,30 @@ public final class BotRemoteItem {
         return data != null && data.copyTag().contains(MARKER_KEY);
     }
 
-    /** Gives the player a remote if they don't already have one in their inventory. */
-    public static void giveTo(ServerPlayer player) {
+    /** True if the player's inventory (including armor/offhand slots) holds a Bot Remote. */
+    public static boolean hasRemote(ServerPlayer player) {
         Inventory inv = player.getInventory();
         for (int i = 0; i < inv.getContainerSize(); i++) {
             if (isRemote(inv.getItem(i))) {
-                return; // already has one
+                return true;
             }
+        }
+        return false;
+    }
+
+    /**
+     * Gives the player a remote if they don't already have one in their inventory
+     * (dropping it at their feet if the inventory is full).
+     *
+     * @return true if a new remote was handed out, false if they already had one
+     */
+    public static boolean giveTo(ServerPlayer player) {
+        if (hasRemote(player)) {
+            return false;
         }
         if (!player.addItem(create())) {
             player.drop(create(), false);
         }
+        return true;
     }
 }
