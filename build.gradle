@@ -27,6 +27,8 @@ dependencies {
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
     implementation include("eu.pb4:common-protection-api:${project.common_protection_api_version}")
+    // Optional: preloads bot permission data when LuckPerms is installed (see BotLoginPreparation).
+    compileOnly "net.luckperms:api:${project.luckperms_api_version}"
 
     testImplementation "org.junit.jupiter:junit-jupiter:5.13.4"
     testImplementation "org.junit.platform:junit-platform-launcher:1.13.4"

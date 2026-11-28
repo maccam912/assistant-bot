@@ -31,9 +31,16 @@ import org.jetbrains.annotations.Nullable;
  */
 public class BotPlayer extends ServerPlayer {
 
+    private static final Component DISMISSED_REASON = Component.literal("Dismissed");
+
     private final MinecraftServer mcServer;
     private @Nullable BotClientConnection botConnection;
-    private boolean despawned;
+    private boolean removing;
+
+    /** True while {@link PlayerList#placeNewPlayer} is adding this bot to the server. */
+    private boolean spawning;
+    /** Set when something disconnected or despawned the bot while it was still spawning. */
+    private @Nullable Component spawnRejection;
 
     /**
      * Desired horizontal velocity, set by NavigationHelper at ~4Hz (task tick rate).
@@ -54,9 +61,6 @@ public class BotPlayer extends ServerPlayer {
 
     public void setOnDisconnectCallback(@Nullable Consumer<Component> callback) {
         this.onDisconnectCallback = callback;
-        if (this.botConnection != null) {
-            this.botConnection.setOnDisconnectCallback(callback);
-        }
     }
 
     public BotPlayer(MinecraftServer server, ServerLevel world, GameProfile profile) {
@@ -79,17 +83,38 @@ public class BotPlayer extends ServerPlayer {
     /**
      * Spawn this bot into the world, making it visible to all players.
      * This registers the bot with the player list and entity tracker.
+     *
+     * @throws BotSpawnException if the bot was disconnected while joining (for example
+     *         by a permissions mod such as LuckPerms); the bot has been removed again
      */
     public void spawn(double x, double y, double z, float yaw, float pitch) {
         ServerLevel world = (ServerLevel) this.level();
         PlayerList playerManager = mcServer.getPlayerList();
 
-        this.botConnection = new BotClientConnection(this.onDisconnectCallback);
+        this.botConnection = new BotClientConnection(this::onConnectionDisconnected);
         CommonListenerCookie clientData = CommonListenerCookie.createInitial(this.getGameProfile(), false);
 
         // This is the key call: it registers the player with the server,
         // sends spawn packets to all clients, and sets up entity tracking.
-        playerManager.placeNewPlayer(this.botConnection, this, clientData);
+        // Mods may disconnect the bot from inside this call (LuckPerms does so from
+        // Fabric's JOIN event when it has no permission data for the player), but
+        // placeNewPlayer keeps going and adds the player to the player list anyway.
+        // Disconnects are therefore deferred until it returns; see spawnRejection.
+        this.spawning = true;
+        try {
+            playerManager.placeNewPlayer(this.botConnection, this, clientData);
+        } catch (RuntimeException e) {
+            this.spawning = false;
+            Component reason = Component.literal("Error while joining: " + e.getMessage());
+            despawn(reason);
+            throw new BotSpawnException(reason, e);
+        }
+        this.spawning = false;
+        if (this.spawnRejection != null) {
+            Component reason = this.spawnRejection;
+            despawn(reason);
+            throw new BotSpawnException(reason);
+        }
 
         // Position the bot after connection setup
         this.teleportTo(world, x, y, z, Set.of(), yaw, pitch, true);
@@ -115,22 +140,56 @@ public class BotPlayer extends ServerPlayer {
 
     /**
      * Remove this bot from the server, running vanilla {@code onDisconnect} cleanup
-     * (including Fabric's disconnect event and leave message) when a disconnect reason
-     * is supplied (such as from {@code /kick}).
+     * (Fabric's disconnect event, which lets mods such as LuckPerms release the bot's
+     * data, and the leave message). If called while the bot is still spawning, the
+     * removal happens as soon as {@link #spawn} has finished adding it.
      */
     public void despawn(@Nullable Component disconnectReason) {
-        if (despawned) return;
-        despawned = true;
+        if (spawning) {
+            if (spawnRejection == null) {
+                spawnRejection = disconnectReason != null ? disconnectReason : DISMISSED_REASON;
+            }
+            return;
+        }
+        if (removing) return; // re-entered from a disconnect handler below
         if (botConnection != null) {
             botConnection.closeSilently();
         }
-        if (disconnectReason != null && this.connection != null) {
-            this.connection.onDisconnect(new DisconnectionDetails(disconnectReason));
+        PlayerList playerList = mcServer.getPlayerList();
+        if (playerList.getPlayer(this.getUUID()) != this) {
+            return; // never joined, or already removed
+        }
+        removing = true;
+        try {
+            if (this.connection != null) {
+                this.connection.onDisconnect(new DisconnectionDetails(
+                        disconnectReason != null ? disconnectReason : DISMISSED_REASON));
+            }
+            if (playerList.getPlayer(this.getUUID()) == this) {
+                playerList.remove(this);
+            }
+        } finally {
+            removing = false;
+        }
+    }
+
+    /**
+     * Called when the server disconnects this bot (vanilla {@code /kick}, another mod, ...).
+     * Lets the owning AssistantBot dismiss itself, then makes sure the player really
+     * leaves even if no AssistantBot is tracking it any more.
+     */
+    private void onConnectionDisconnected(Component reason) {
+        if (spawning) {
+            if (spawnRejection == null) {
+                spawnRejection = reason;
+            }
             return;
         }
-        if (mcServer.getPlayerList().getPlayer(this.getUUID()) == this) {
-            mcServer.getPlayerList().remove(this);
+        Consumer<Component> callback = this.onDisconnectCallback;
+        if (callback != null) {
+            callback.accept(reason);
         }
+        despawn(reason);
     }
 
     // --- Override tick to keep chunk tracking updated and apply movement ---

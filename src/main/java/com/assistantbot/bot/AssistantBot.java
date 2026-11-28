@@ -65,10 +65,19 @@ public class AssistantBot {
     }
 
     public AssistantBot(ServerPlayer owner, Set<String> takenNamesLowercase) {
+        this(owner, UUID.randomUUID(), formatBotName(owner.getName().getString(), takenNamesLowercase));
+    }
+
+    /**
+     * Spawns a bot with a pre-chosen identity next to {@code owner}.
+     *
+     * @throws BotSpawnException if the server refused to let the bot join; nothing is left behind
+     */
+    public AssistantBot(ServerPlayer owner, UUID botUuid, String botName) {
         this.ownerUuid = owner.getUUID();
         this.ownerName = owner.getName().getString();
-        this.botUuid = UUID.randomUUID();
-        this.botName = formatBotName(ownerName, takenNamesLowercase);
+        this.botUuid = botUuid;
+        this.botName = botName;
         this.world = (ServerLevel) owner.level();
 
         GameProfile profile = new GameProfile(botUuid, botName);

@@ -31,8 +31,8 @@ Output jar: `build/libs/assistant-bot-<version>.jar`
 | Command | Description |
 |---------|-------------|
 | `/assistant summon` | Spawn your personal bot (one per player; if you already have one, nothing spawns and you just get a Bot Remote if yours is missing) |
-| `/assistant dismiss [target\|all]` | Remove your bot, a named/offline owner's bot (by owner name, `Bot_<owner>`, or UUID), or `all` (ops/console/RCON). `/assistant <player> dismiss` also works when `<player>` is offline, and vanilla `/kick Bot_<owner>` cleanly dismisses the bot |
-| `/assistant list` | List all active bots (`Bot_<owner>`), whether their owner is online/offline, task status, and position |
+| `/assistant dismiss [target\|all]` | Remove your bot, a named/offline owner's bot (by owner name, `Bot_<owner>`, or UUID), or `all` (ops/console/RCON; also removes untracked bot players). `/assistant <player> dismiss` also works when `<player>` is offline, and vanilla `/kick Bot_<owner>` cleanly dismisses the bot |
+| `/assistant list` | List all active bots (`Bot_<owner>`), whether their owner is online/offline, task status, and position; also flags untracked bot players |
 | `/assistant follow` / `come` | Bot follows you |
 | `/assistant stop` | Bot goes idle |
 | `/assistant think` | Start TypeSafe reactive mode (default: follow; owner chat changes goals) |
@@ -71,6 +71,10 @@ right-click (`UseItemCallback`); clicks are caught in `clicked` and dispatched t
   TypeSafe request. See [setup and behavior](docs/typesafe-think.md).
 - **Think work is freeform** — Terrain/inventory snapshots supply bounded place/dig/pickup/move/craft choices. No build template or OpenRouter planner. Resource gathering retains the project; completion/release clears it.
 - **Owner-attributed claim protection** — `ClaimGuard` checks vanilla world border & spawn protection, Patbox's Common Protection API (bundled via JiJ, automatically integrating Flan, GOML, FTB Chunks, etc.), and standard Fabric player events (`PlayerBlockBreakEvents`, `UseBlockCallback`, `AttackEntityCallback`) under the owner's UUID/name (online or offline). Builds and undos skip protected blocks and report how many were blocked.
+- **Bots skip the login phase** — `BotPlayer` joins via `placeNewPlayer`, so mods that load player data at login
+  (LuckPerms) would refuse it. `BotLoginPreparation` preloads the bot's LuckPerms user first (optional
+  `compileOnly` API), and a disconnect during `placeNewPlayer` is deferred until the join finishes, then the bot is
+  removed and the summon fails cleanly (`BotSpawnException`) instead of leaving an untracked player behind.
 - **Server-side only** — All logic runs on the logical server. Works in singleplayer
   (which has an embedded server) and dedicated servers.
 - **ServerPlayer-style actor** — `BotPlayer` extends Minecraft's `ServerPlayer`
@@ -83,6 +87,7 @@ right-click (`UseItemCallback`); clicks are caught in `clicked` and dispatched t
 - Fabric Loader ≥0.19.3
 - Fabric API (commands, lifecycle/player events)
 - Common Protection API 2.0.0 (JiJ)
+- LuckPerms API 5.4 (optional, `compileOnly`)
 - Java 25
 
 ## Inspiration

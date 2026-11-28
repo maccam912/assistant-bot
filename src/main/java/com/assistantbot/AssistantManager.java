@@ -2,6 +2,8 @@ package com.assistantbot;
 
 import com.assistantbot.bot.AssistantBot;
 import com.assistantbot.bot.BotPlayer;
+import com.assistantbot.bot.BotSpawnException;
+import com.assistantbot.compat.BotLoginPreparation;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -11,6 +13,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.function.Function;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
@@ -23,6 +27,8 @@ import org.jetbrains.annotations.Nullable;
 public class AssistantManager {
     private static final AssistantManager INSTANCE = new AssistantManager();
     private final Map<UUID, AssistantBot> bots = new LinkedHashMap<>();
+    /** Owners whose bot is waiting for {@link BotLoginPreparation} before it joins. */
+    private final Set<UUID> pendingSummons = new HashSet<>();
 
     public static AssistantManager getInstance() {
         return INSTANCE;
@@ -89,33 +95,133 @@ public class AssistantManager {
     }
 
     /**
-     * Spawns a bot for {@code owner}. Each owner may have at most one bot, and bots
-     * can't own bots, so this spawns nothing and returns {@code null} when the owner
-     * already has a bot or is itself an assistant bot.
+     * Starts summoning a bot for {@code owner}. Each owner may have at most one bot
+     * (one that is still joining counts), and bots can't own bots, so this spawns
+     * nothing and returns {@code null} in those cases.
+     *
+     * <p>Otherwise returns a future, completed on the server thread, with the new bot,
+     * or exceptionally with a {@link BotSpawnException} if the bot couldn't join. It is
+     * usually already complete; it only waits when a mod such as LuckPerms must load
+     * the bot's data first (see {@link BotLoginPreparation}).
      */
-    public @Nullable AssistantBot summon(ServerPlayer owner) {
+    public @Nullable CompletableFuture<AssistantBot> summon(ServerPlayer owner) {
         if (owner instanceof BotPlayer) {
             return null;
         }
         UUID ownerUuid = owner.getUUID();
-        if (bots.containsKey(ownerUuid)) {
+        if (bots.containsKey(ownerUuid) || pendingSummons.contains(ownerUuid)) {
             return null;
         }
 
+        MinecraftServer server = owner.level().getServer();
+        UUID botUuid = UUID.randomUUID();
+        String botName = AssistantBot.formatBotName(owner.getName().getString(), takenBotNames(server));
+        CompletableFuture<Void> ready = BotLoginPreparation.prepare(botUuid, botName);
+
+        CompletableFuture<AssistantBot> result = new CompletableFuture<>();
+        if (ready.isDone()) {
+            finishSummon(server, ownerUuid, botUuid, botName, ready, result);
+            return result;
+        }
+        pendingSummons.add(ownerUuid);
+        ready.whenComplete((ignored, error) -> server.execute(() -> {
+            pendingSummons.remove(ownerUuid);
+            finishSummon(server, ownerUuid, botUuid, botName, ready, result);
+        }));
+        return result;
+    }
+
+    private void finishSummon(
+            MinecraftServer server,
+            UUID ownerUuid,
+            UUID botUuid,
+            String botName,
+            CompletableFuture<Void> ready,
+            CompletableFuture<AssistantBot> result) {
+        try {
+            ready.join();
+        } catch (RuntimeException e) {
+            Throwable cause = e instanceof CompletionException && e.getCause() != null ? e.getCause() : e;
+            AssistantMod.LOGGER.warn("Could not prepare bot {} to join", botName, cause);
+            result.completeExceptionally(new BotSpawnException(
+                    Component.literal("Could not load the bot's data: " + cause.getMessage()), cause));
+            return;
+        }
+
+        ServerPlayer owner = server.getPlayerList().getPlayer(ownerUuid);
+        if (owner == null || owner.hasDisconnected()) {
+            result.completeExceptionally(new BotSpawnException(
+                    Component.literal("You left before your bot could join.")));
+            return;
+        }
+        if (bots.containsKey(ownerUuid)) {
+            // Unreachable while pendingSummons guards summon(); never replace a bot.
+            result.completeExceptionally(new BotSpawnException(
+                    Component.literal("You already have a bot.")));
+            return;
+        }
+
+        try {
+            AssistantBot bot = new AssistantBot(owner, botUuid, botName);
+            bots.put(ownerUuid, bot);
+            result.complete(bot);
+        } catch (BotSpawnException e) {
+            AssistantMod.LOGGER.warn("Assistant bot {} for {} was refused by the server: {}",
+                    botName, owner.getName().getString(), e.getReason().getString());
+            result.completeExceptionally(e);
+        } catch (RuntimeException e) {
+            AssistantMod.LOGGER.error("Failed to spawn assistant bot {}", botName, e);
+            result.completeExceptionally(new BotSpawnException(
+                    Component.literal("Failed to spawn: " + e.getMessage()), e));
+        }
+    }
+
+    private Set<String> takenBotNames(@Nullable MinecraftServer server) {
         Set<String> takenNames = new HashSet<>();
         for (AssistantBot existing : bots.values()) {
             takenNames.add(existing.getBotName().toLowerCase(Locale.ROOT));
         }
-        MinecraftServer server = owner.level().getServer();
         if (server != null) {
             for (ServerPlayer online : server.getPlayerList().getPlayers()) {
                 takenNames.add(online.getName().getString().toLowerCase(Locale.ROOT));
             }
         }
+        return takenNames;
+    }
 
-        AssistantBot bot = new AssistantBot(owner, takenNames);
-        bots.put(ownerUuid, bot);
-        return bot;
+    /** True while a bot for this owner is waiting to join (see {@link #summon}). */
+    public boolean isSummoning(UUID ownerUuid) {
+        return pendingSummons.contains(ownerUuid);
+    }
+
+    /**
+     * Bot players on the server that no AssistantBot tracks, e.g. leftovers from a
+     * failed spawn. They can't be controlled, so the only thing to do is remove them.
+     */
+    public List<BotPlayer> findUntrackedBotPlayers(MinecraftServer server) {
+        Set<ServerPlayer> tracked = new HashSet<>();
+        for (AssistantBot bot : bots.values()) {
+            if (bot.getFakePlayer() != null) {
+                tracked.add(bot.getFakePlayer());
+            }
+        }
+        List<BotPlayer> untracked = new ArrayList<>();
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player instanceof BotPlayer botPlayer && !tracked.contains(botPlayer)) {
+                untracked.add(botPlayer);
+            }
+        }
+        return untracked;
+    }
+
+    /** Removes every {@link #findUntrackedBotPlayers untracked} bot player and returns their names. */
+    public List<String> removeUntrackedBotPlayers(MinecraftServer server) {
+        List<String> removed = new ArrayList<>();
+        for (BotPlayer botPlayer : findUntrackedBotPlayers(server)) {
+            removed.add(botPlayer.getName().getString());
+            botPlayer.despawn(Component.literal("Dismissed"));
+        }
+        return removed;
     }
 
     public void remove(UUID ownerUuid) {
